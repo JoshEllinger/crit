@@ -33,13 +33,6 @@ type (
 	bodyRewriter   = func(string) string
 )
 
-func shortSHAString(sha string) string {
-	if len(sha) <= 7 {
-		return sha
-	}
-	return sha[:7]
-}
-
 // bodyHashAtPush returns a short stable digest of a comment body. We use
 // the first 16 hex chars (64 bits) of SHA-256 — collision risk is
 // negligible at single-PR scale (≤50 comments) and keeps review files
@@ -508,6 +501,25 @@ func versionAtLeast(version string, wantMajor, wantMinor, wantPatch int) bool {
 		return minor > wantMinor
 	}
 	return patch >= wantPatch
+}
+
+// prCommitsListLimit is the most commits GitHub's "list commits on a pull
+// request" endpoint returns, however many pages are requested.
+const prCommitsListLimit = 250
+
+// fetchPRCommitSHAs lists the SHAs of the PR's commits (at most
+// prCommitsListLimit of them).
+func fetchPRCommitSHAs(id forge.ChangeID) ([]string, error) {
+	out, err := exec.Command("gh", ghAPIArgs(id,
+		fmt.Sprintf("repos/{owner}/{repo}/pulls/%d/commits", id.Number),
+		"--paginate",
+		"--jq",
+		".[].sha",
+	)...).Output()
+	if err != nil {
+		return nil, fmt.Errorf("listing PR #%d commits: %w", id.Number, err)
+	}
+	return strings.Fields(string(out)), nil
 }
 
 func fetchPRCommentsWithSlurp(id forge.ChangeID) ([]ghComment, error) {
@@ -1252,7 +1264,9 @@ func parsePushEvent(flag string) (string, error) {
 }
 
 // buildReviewPayload constructs the JSON body for a GitHub PR review request.
-func buildReviewPayload(comments []map[string]any, message string, event string) ([]byte, error) {
+// commitID pins the review (and its line comments) to that commit; when empty
+// the key is left out and GitHub uses the PR's latest commit.
+func buildReviewPayload(comments []map[string]any, message, event, commitID string) ([]byte, error) {
 	if comments == nil {
 		comments = []map[string]any{}
 	}
@@ -1260,6 +1274,9 @@ func buildReviewPayload(comments []map[string]any, message string, event string)
 		"event":    event,
 		"body":     message,
 		"comments": comments,
+	}
+	if commitID != "" {
+		review["commit_id"] = commitID
 	}
 	return json.Marshal(review)
 }
@@ -1308,9 +1325,10 @@ func ghAPIErrorEntry(raw json.RawMessage) string {
 
 // createGHReview posts a review with inline comments to a GitHub PR.
 // message is the top-level review body (empty string posts no top-level comment).
+// commitID, when set, is sent as the review's commit_id.
 // Returns a map of "path:endLine" -> GitHubID for each created comment.
-func createGHReview(id forge.ChangeID, comments []map[string]any, message string, event string) (map[string]int64, error) {
-	data, err := buildReviewPayload(comments, message, event)
+func createGHReview(id forge.ChangeID, comments []map[string]any, message, event, commitID string) (map[string]int64, error) {
+	data, err := buildReviewPayload(comments, message, event, commitID)
 	if err != nil {
 		return nil, fmt.Errorf("marshaling review: %w", err)
 	}

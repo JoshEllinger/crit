@@ -565,6 +565,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) { //nolint
 		resp["close_on_approve_after_ms"] = ms
 	}
 
+	// Where the global config lives (XDG or legacy), for settings-panel hints.
+	resp["global_config_path"] = config.GlobalConfigDisplayPath()
+
 	// The user's own stylesheet, for the settings panel's Custom CSS card.
 	if path := config.CustomCSSPath(); path != "" {
 		resp["custom_css_path"] = path
@@ -774,6 +777,12 @@ func (s *Server) serveAssets(frontendFS embed.FS) http.Handler {
 		case "/themes.html":
 			themes(w, r)
 		default:
+			// The Excalidraw canvas in the sandboxed preview frame has an
+			// opaque origin, and FontFace loads are CORS requests. The fonts
+			// are public files from the binary, like the agent scripts.
+			if strings.HasPrefix(r.URL.Path, "/fonts/") {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			}
 			files.ServeHTTP(w, r)
 		}
 	})
@@ -833,7 +842,7 @@ func (s *Server) serveEmbeddedCSS(name string) http.HandlerFunc {
 	}
 }
 
-// handleCustomCSS serves ~/.crit/custom.css, read on every request so edits
+// handleCustomCSS serves the user stylesheet (userdirs.CustomCSS), read on every request so edits
 // apply on reload. Without one it answers 204 No Content, an empty
 // stylesheet, so pages can link it unconditionally. A file that exists but
 // can't be read is logged.
@@ -1181,7 +1190,8 @@ func (s *Server) handleShare(w http.ResponseWriter, r *http.Request) { //nolint:
 		return
 	}
 
-	critPath := s.session.Load().CritJSONPath()
+	sess := s.session.Load()
+	critPath := sess.CritJSONPath()
 
 	// Comments are loaded from the review file by their session path. For a
 	// preview the uploaded files are crawled (keyed by the entry path), but the
@@ -1189,14 +1199,14 @@ func (s *Server) handleShare(w http.ResponseWriter, r *http.Request) { //nolint:
 	// load, then shareReviewFiles re-keys them to the crawl entry. The scope is
 	// always the session's file identity so restoreShareStateLocked matches it
 	// on restart (it recomputes scope from s.Files, not from the crawled set).
-	scopePaths := s.session.Load().FilePathsSnapshot()
+	scopePaths := sess.FilePathsSnapshot()
 	commentPaths := filePaths
 	if reviewType == "preview" {
 		commentPaths = scopePaths
 	}
 
-	cliArgs := s.shareCLIArgsForSession(s.session.Load())
-	res, err := share.ShareReviewFilesWithCLIArgs(critPath, files, commentPaths, target.URL, target.Auth.Token, s.author, cliArgs, shareReq.Org, shareReq.Visibility, reviewType)
+	cliArgs := s.shareCLIArgsForSession(sess)
+	res, err := share.ShareReviewFilesWithCLIArgs(critPath, files, commentPaths, target.URL, target.Auth.Token, s.author, cliArgs, shareReq.Org, shareReq.Visibility, reviewType, sess.ShareRepoName())
 	if err != nil {
 		if errors.Is(err, share.ErrShareUnauthorized) {
 			auth.ClearTargetAuth(target.URL)
@@ -1208,9 +1218,9 @@ func (s *Server) handleShare(w http.ResponseWriter, r *http.Request) { //nolint:
 		return
 	}
 
-	s.session.Load().SetSharedTarget(res.URL, target.URL, res.DeleteToken)
-	s.session.Load().SetShareScope(share.ShareScope(scopePaths))
-	s.session.Load().SetShareOrgInfo(shareReq.Org, shareReq.OrgName, shareReq.Visibility)
+	sess.SetSharedTarget(res.URL, target.URL, res.DeleteToken)
+	sess.SetShareScope(share.ShareScope(scopePaths))
+	sess.SetShareOrgInfo(shareReq.Org, shareReq.OrgName, shareReq.Visibility)
 	s.recordSharedLines(share.SharedLines(res.Comments))
 	if s.configConfigured {
 		_ = config.MutateShareTargets(func(_ *[]config.ShareTarget) error { return nil })
@@ -1365,7 +1375,7 @@ func (s *Server) handleSharePayload(w http.ResponseWriter, r *http.Request) {
 	comments, reviewRound := share.LoadCommentsForShare(critPath, filePaths, s.author)
 	cliArgs := share.LoadCliArgsFromReviewFile(critPath)
 	s.setRelaySharedLines(comments)
-	writeJSON(w, share.BuildSharePayload(files, comments, reviewRound, cliArgs, "", "", ""))
+	writeJSON(w, share.BuildSharePayload(files, comments, reviewRound, cliArgs, "", "", "", sess.ShareRepoName()))
 }
 
 // handlePreviewPayload returns the share payload for a preview session: it
@@ -1400,7 +1410,7 @@ func (s *Server) handlePreviewPayload(w http.ResponseWriter, r *http.Request) {
 	if reviewRound == 0 {
 		reviewRound = 1
 	}
-	writeJSON(w, share.BuildSharePayload(files, comments, reviewRound, s.shareCLIArgsForSession(sess), "", "", "preview"))
+	writeJSON(w, share.BuildSharePayload(files, comments, reviewRound, s.shareCLIArgsForSession(sess), "", "", "preview", sess.ShareRepoName()))
 }
 
 // handleUpsertPayload returns the JSON payload that would be PUT to
@@ -1435,7 +1445,7 @@ func (s *Server) handleUpsertPayload(w http.ResponseWriter, r *http.Request) {
 	cliArgs := s.shareCLIArgsForSession(sess)
 	deleteToken := sess.GetDeleteToken()
 	s.setRelaySharedLines(comments)
-	writeJSON(w, buildUpsertPayload(files, comments, deleteToken, reviewRound, cliArgs))
+	writeJSON(w, share.BuildUpsertPayload(files, comments, deleteToken, reviewRound, cliArgs, sess.ShareRepoName()))
 }
 
 // setRelaySharedLines remembers the comment lines of a payload handed to the
@@ -1516,7 +1526,7 @@ func (s *Server) handleShareReshare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := share.UpsertShareToWeb(existingCfg, files, comments, s.authTokenSnapshot())
+	result, err := share.UpsertShareToWeb(existingCfg, files, comments, s.authTokenSnapshot(), sess.ShareRepoName())
 	if err != nil {
 		s.writeShareTransportError(w, err)
 		return
@@ -1996,6 +2006,7 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 			Quote     string     `json:"quote"`
 			Author    string     `json:"author"`
 			Scope     string     `json:"scope"`
+			FileHash  string     `json:"file_hash"`
 			DOMAnchor *DOMAnchor `json:"dom_anchor"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -2007,13 +2018,13 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		sess := s.session.Load()
 		// Live pin: route to AddLivePin before line validation.
 		if req.DOMAnchor != nil {
 			author := req.Author
 			if author == "" {
 				author = s.author
 			}
-			sess := s.session.Load()
 			c, ok := sess.AddLivePin(path, req.Body, author, s.authUserID(), req.DOMAnchor)
 			if !ok {
 				http.Error(w, "Live pin rejected", http.StatusBadRequest)
@@ -2033,10 +2044,10 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 		// Ensure the file is registered in the session. Files that appear after
 		// startup (e.g. user creates a new file while reviewing) may be visible in
 		// scoped views but not yet in s.Files.
-		s.session.Load().EnsureFileEntry(path)
+		sess.EnsureFileEntry(path)
 
 		if req.Scope == "file" {
-			c, ok := s.session.Load().AddFileComment(path, req.Body, req.Author, s.authUserID())
+			c, ok := sess.AddFileComment(path, req.Body, req.Author, s.authUserID())
 			if !ok {
 				http.Error(w, "File not found", http.StatusNotFound)
 				return
@@ -2050,8 +2061,12 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		c, ok := s.session.Load().AddComment(path, req.StartLine, req.EndLine, normalizeCommentSide(req.Side), req.Body, req.Quote, req.Author, s.authUserID())
-		if !ok {
+		c, err := sess.AddCommentWithFileHash(path, req.StartLine, req.EndLine, normalizeCommentSide(req.Side), req.Body, req.Quote, req.Author, s.authUserID(), req.FileHash)
+		if errors.Is(err, session.ErrCommentFileChanged) {
+			http.Error(w, "File changed since the comment was opened", http.StatusConflict)
+			return
+		}
+		if err != nil {
 			http.Error(w, "File not found", http.StatusNotFound)
 			return
 		}
@@ -2556,6 +2571,19 @@ func (s *Server) handleRoundComplete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
+// rangeHeadMovedMessage is the daemon log line for a range head that moved
+// between rounds.
+func rangeHeadMovedMessage(mv session.RangeHeadMove) string {
+	msg := fmt.Sprintf("Range head moved: %.7s -> %.7s", mv.OldHead, mv.NewHead)
+	if mv.Rewritten {
+		msg += " (branch rewritten)"
+	}
+	if mv.Carried > 0 {
+		msg += fmt.Sprintf(", %d comment(s) carried forward", mv.Carried)
+	}
+	return msg
+}
+
 // handleFocus accepts POST /api/focus to switch the session's focus.
 // Body is a JSON Focus payload. Rejects full-stack scope without DefaultSHA
 // with HTTP 400. SetFocus emits SSE focus-changed on success.
@@ -2810,10 +2838,10 @@ func (s *Server) handleReviewCycle(w http.ResponseWriter, r *http.Request) {
 	if !sess.IsAwaitingFirstReview() {
 		// A --range review whose head is HEAD (or a branch) shows the commit
 		// the agent is at now, not the one it was at when the daemon started.
-		if oldHead, newHead, err := sess.FollowRangeHead(); err != nil {
+		if mv, err := sess.FollowRangeHead(); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: range head not updated: %v\n", err)
-		} else if newHead != "" {
-			fmt.Fprintf(os.Stderr, "Range head moved: %.7s -> %.7s\n", oldHead, newHead)
+		} else if mv.NewHead != "" {
+			fmt.Fprintln(os.Stderr, rangeHeadMovedMessage(mv))
 		}
 		// Agent finished changes — signal round-complete so browser refreshes
 		sess.SignalRoundComplete()
@@ -3132,6 +3160,12 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Repo files are untrusted and share the daemon's origin. The review page
+	// loads them only as <img>, which this policy does not affect; an HTML or
+	// SVG file opened here directly (a link, or a sandboxed preview navigating
+	// its tab) renders without script and on an opaque origin.
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeFile(w, r, cleanPath)
 }
 

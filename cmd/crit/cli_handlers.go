@@ -7,6 +7,7 @@ import (
 	"github.com/JoshEllinger/crit/internal/config"
 	"github.com/JoshEllinger/crit/internal/forge"
 	"github.com/JoshEllinger/crit/internal/live"
+	"github.com/JoshEllinger/crit/internal/migrate"
 	"github.com/JoshEllinger/crit/internal/preview"
 	"github.com/JoshEllinger/crit/internal/review"
 	"github.com/JoshEllinger/crit/internal/session"
@@ -29,6 +30,9 @@ func runStatus(args []string)    { clicmd.Exit(session.RunStatus(args)) }
 func runCleanup(args []string)   { clicmd.Exit(review.RunCleanup(args)) }
 func runPR(args []string)        { clicmd.Exit(forge.RunChange(forge.GitHub, args)) }
 func runMR(args []string)        { clicmd.Exit(forge.RunChange(forge.GitLab, args)) }
+
+// runMigrateXDG is transitional (GitHub issue #1227).
+func runMigrateXDG(args []string) { clicmd.Exit(migrate.RunMigrateXDG(args)) }
 
 func runLive(args []string)    { live.RunLive(args) }
 func runPreview(args []string) { preview.RunPreview(args) }

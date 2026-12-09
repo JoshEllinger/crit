@@ -18,6 +18,8 @@ import (
 	"github.com/JoshEllinger/crit/internal/config"
 	"github.com/JoshEllinger/crit/internal/review"
 	"github.com/JoshEllinger/crit/internal/session"
+	"github.com/JoshEllinger/crit/internal/userdirs"
+	"github.com/JoshEllinger/crit/internal/vcs"
 	webassets "github.com/JoshEllinger/crit/web"
 	"github.com/mdp/qrterminal/v3"
 	"golang.org/x/term"
@@ -45,6 +47,73 @@ type unpublishFlags struct {
 	files            []string
 }
 
+// currentRepoName is the name of the repository (git, jj or Sapling) that
+// holds the current directory, as a review's header shows it
+// (session.SessionInfo.RepoName). crit share sends it with the review. Outside
+// a repository it is empty, so no folder name (such as the home folder's) is
+// sent.
+func currentRepoName() string {
+	v := vcs.DetectVCSQuiet("")
+	if v == nil {
+		return ""
+	}
+	root, err := v.RepoRoot()
+	if err != nil {
+		return ""
+	}
+	return session.RepoNameFor("", root)
+}
+
+// reviewRepoName is the repo_name crit share sends for the review at
+// critPath, matching Session.ShareRepoName so the CLI and the Share button
+// agree. A plan review lives in crit's state folder and sends none. A review
+// that recorded the directory its daemon ran in names that directory's
+// repository (none outside one), so `crit share --session <id>` run from
+// elsewhere still names the review's repository. Older reviews without the
+// directory fall back to the current one.
+func reviewRepoName(critPath string) string {
+	if isPlanReviewPath(critPath) {
+		return ""
+	}
+	cj, err := review.LoadCritJSON(critPath)
+	if err != nil || cj.CWD == "" {
+		return currentRepoName()
+	}
+	return session.RepoNameFor("", repoRootIn(cj.CWD))
+}
+
+// isPlanReviewPath reports whether critPath is under a state root's plans
+// folder, where plan sessions keep their reviews.
+func isPlanReviewPath(critPath string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	clean := filepath.Clean(critPath)
+	for _, dir := range userdirs.StateDirs(home) {
+		plans := filepath.Join(dir, "plans") + string(filepath.Separator)
+		if strings.HasPrefix(clean, plans) {
+			return true
+		}
+	}
+	return false
+}
+
+// repoRootIn returns the root of the git, jj or Sapling repository holding
+// dir, or "" when dir is in none.
+func repoRootIn(dir string) string {
+	if out, err := vcs.RunGitInDir(dir, "rev-parse", "--show-toplevel"); err == nil {
+		return strings.TrimSpace(out)
+	}
+	if out, err := vcs.JJCommandInDir(dir, "root"); err == nil {
+		return strings.TrimSpace(out)
+	}
+	if out, err := vcs.SLCommandInDir(dir, "root"); err == nil {
+		return strings.TrimSpace(out)
+	}
+	return ""
+}
+
 func postPreviewShare(htmlPath, svcURL, authToken, org, visibility string) (string, error) {
 	entryPath := session.PreviewEntryPath(htmlPath, "")
 	files, err := session.CrawlPreview(htmlPath, entryPath)
@@ -52,7 +121,7 @@ func postPreviewShare(htmlPath, svcURL, authToken, org, visibility string) (stri
 		return "", fmt.Errorf("crawling preview assets: %w", err)
 	}
 
-	payload := BuildSharePayload(files, nil, 1, []string{"preview", entryPath}, org, visibility, "preview")
+	payload := BuildSharePayload(files, nil, 1, []string{"preview", entryPath}, org, visibility, "preview", currentRepoName())
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return "", fmt.Errorf("marshaling preview payload: %w", err)
@@ -148,7 +217,7 @@ func runSharePreview(sf shareFlags) error {
 	if sf.sessionID != "" {
 		return clicmd.Usage("Error: --preview cannot be combined with --session")
 	}
-	cfg := LoadShareConfig()
+	cfg := config.LoadCurrentConfigOrGlobal()
 	target, ok, err := config.SelectShareTarget(sf.svcURL, sf.svcURLSet, cfg)
 	if err != nil {
 		return err
@@ -258,7 +327,7 @@ func runShareExisting(existingCfg session.CritJSON, critPath string, files []Sha
 
 	allComments, _ := LoadCommentsForShare(critPath, sharePaths, fallbackAuthor)
 
-	result, err := UpsertShareToWeb(existingCfg, files, allComments, authToken)
+	result, err := UpsertShareToWeb(existingCfg, files, allComments, authToken, reviewRepoName(critPath))
 	if err != nil {
 		if errors.Is(err, ErrShareUnauthorized) {
 			handleShareAuthError(svcURL)
@@ -289,7 +358,7 @@ func runShareExisting(existingCfg session.CritJSON, critPath string, files []Sha
 }
 
 func runShareNew(critPath string, files []ShareFile, filePaths []string, svcURL, authToken, fallbackAuthor, org, visibility string, showQR bool) error {
-	res, err := ShareReviewFiles(critPath, files, filePaths, svcURL, authToken, fallbackAuthor, org, visibility, "")
+	res, err := ShareReviewFiles(critPath, files, filePaths, svcURL, authToken, fallbackAuthor, org, visibility, "", reviewRepoName(critPath))
 	if err != nil {
 		if errors.Is(err, ErrShareUnauthorized) {
 			handleShareAuthError(svcURL)
@@ -343,7 +412,7 @@ func RunShare(args []string) error { //nolint:gocyclo // CLI dispatcher
 
 	flagURL := sf.svcURLSet
 
-	cfg := LoadShareConfig()
+	cfg := config.LoadCurrentConfigOrGlobal()
 	applyShareConfigDefaults(&sf, cfg)
 
 	languages, err := webassets.CompileLanguages(cfg.Languages)
@@ -381,7 +450,7 @@ func RunShare(args []string) error { //nolint:gocyclo // CLI dispatcher
 	}
 	sf.svcURL = target.URL
 	auth.LazyBackfillTargetAuth(target.URL)
-	if refreshed, found, _ := config.FindShareTarget(LoadShareConfig(), target.URL); found {
+	if refreshed, found, _ := config.FindShareTarget(config.LoadCurrentConfigOrGlobal(), target.URL); found {
 		target = refreshed
 	}
 	authToken := target.Auth.Token
@@ -534,7 +603,7 @@ func resolveFetchReviewPath(args []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cfg := LoadShareConfig()
+	cfg := config.LoadCurrentConfigOrGlobal()
 	return review.ResolveCommandReviewPathWithSession(sessionID, outputDir, cfg.Output)
 }
 
@@ -582,7 +651,7 @@ func runFetchUnderLock(critPath string) error {
 		return clicmd.Usage("Error: no share URL in review file. Run `crit share` first.")
 	}
 
-	target, err := resolveOperationTarget(LoadShareConfig(), "", false, cj, true)
+	target, err := resolveOperationTarget(config.LoadCurrentConfigOrGlobal(), "", false, cj, true)
 	if err != nil {
 		return err
 	}
@@ -679,7 +748,7 @@ func RunUnpublish(args []string) error {
 		return err
 	}
 
-	unpubCfg := LoadShareConfig()
+	unpubCfg := config.LoadCurrentConfigOrGlobal()
 	applyUnpublishConfigDefaults(&f, unpubCfg)
 
 	critPath, err := review.ResolveCommandReviewPathWithSessionArgs(f.sessionID, f.outputDir, f.configuredOutput, f.files)

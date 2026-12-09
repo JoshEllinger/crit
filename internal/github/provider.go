@@ -87,9 +87,6 @@ func (Provider) Push(_ context.Context, request forge.PushRequest) (forge.PushRe
 }
 
 func githubPullArgs(request forge.PullRequest) ([]string, error) {
-	if request.Args != nil {
-		return request.Args, nil
-	}
 	args := []string{}
 	if request.Viewed {
 		args = append(args, "--viewed")
@@ -112,9 +109,6 @@ func githubPullArgs(request forge.PullRequest) ([]string, error) {
 }
 
 func githubPushArgs(request forge.PushRequest) ([]string, error) {
-	if request.Args != nil {
-		return request.Args, nil
-	}
 	args, err := githubPullArgs(forge.PullRequest{
 		ChangeSpec: request.ChangeSpec,
 		OutputDir:  request.OutputDir,
@@ -133,6 +127,9 @@ func githubPushArgs(request forge.PushRequest) ([]string, error) {
 	}
 	if request.Message != "" {
 		prefix = append(prefix, "--message", request.Message)
+	}
+	if request.Commit != "" {
+		prefix = append(prefix, "--commit", request.Commit)
 	}
 	return append(prefix, args...), nil
 }
