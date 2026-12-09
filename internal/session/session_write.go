@@ -38,6 +38,9 @@ func (s *Session) scheduleWrite() {
 // critJSONPath returns the review identity path. In v4 the identity is a
 // folder containing review.json and snapshots.json — see ReviewPathsFor.
 func (s *Session) critJSONPath() string {
+	if s.Ephemeral {
+		return ""
+	}
 	if s.OutputDir != "" {
 		return filepath.Join(s.OutputDir, ".crit")
 	}
@@ -387,7 +390,7 @@ func (s *Session) writeReviewFile(critPath string, mutate func(*CritJSON)) error
 		// B1: remove ONLY review.json. Snapshots are server-only state and
 		// may still be valid for the timeline; full-folder cleanup belongs to
 		// explicit cleanup paths (clearCritJSON, ClearAllComments,
-		// deleteStaleReviews, cleanupOnApproval).
+		// deleteStaleReviewsSilent, cleanupOnApproval).
 		if err := os.Remove(paths.Review); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("removing empty review file: %w", err)
 		}

@@ -111,14 +111,6 @@ func parseScopeSpec(s string) (DiffScope, error) {
 	return scope, nil
 }
 
-// shortSHA returns a 7-char SHA prefix for display. Defensive against short input.
-func shortSHA(sha string) string {
-	if len(sha) > 7 {
-		return sha[:7]
-	}
-	return sha
-}
-
 // ChangeSpec is one provider-tagged pull or merge request identifier.
 type ChangeSpec struct {
 	Forge string
@@ -298,7 +290,7 @@ func resolveFocusFromRange(rangeSpec string, remoteFiles bool, v vcs.VCS, repoRo
 		BaseSHA:   base,
 		HeadSHA:   head,
 		HeadRef:   headRef,
-		Label:     fmt.Sprintf("%s..%s", shortSHA(base), shortSHA(head)),
+		Label:     fmt.Sprintf("%s..%s", vcs.ShortSHA(base), vcs.ShortSHA(head)),
 		DiffScope: DiffScopeLayer,
 		IsStacked: false,
 	}, nil
@@ -373,13 +365,7 @@ func ResolveCommentScope(override CommentFocusOverride, outputDir string) (Inher
 // must match either the running daemon's diff scope or the on-disk ActiveDiffScope.
 func resolveExplicitScope(daemon *Focus, outputDir string, want DiffScope, wantStr, errMsg string) (InheritedScope, error) {
 	if daemon != nil && daemon.Kind == FocusRange && daemon.DiffScope == want {
-		return InheritedScope{
-			HeadSHA:      daemon.HeadSHA,
-			BaseSHA:      daemon.BaseSHA,
-			Forge:        daemon.Forge,
-			ChangeNumber: daemon.ChangeNumber,
-			DiffScope:    wantStr,
-		}, nil
+		return session.ScopeFromFocus(*daemon, wantStr), nil
 	}
 	if cj, ok := loadCritJSONForOutputDir(outputDir); ok && cj.ActiveDiffScope == wantStr {
 		return InheritedScope{DiffScope: wantStr}, nil
@@ -392,13 +378,7 @@ func resolveExplicitScope(daemon *Focus, outputDir string, want DiffScope, wantS
 // InheritedScope when neither is available.
 func resolveAutoScope(daemon *Focus, outputDir string) InheritedScope {
 	if daemon != nil && daemon.Kind == FocusRange {
-		return InheritedScope{
-			HeadSHA:      daemon.HeadSHA,
-			BaseSHA:      daemon.BaseSHA,
-			Forge:        daemon.Forge,
-			ChangeNumber: daemon.ChangeNumber,
-			DiffScope:    string(daemon.DiffScope),
-		}
+		return session.ScopeFromFocus(*daemon, string(daemon.DiffScope))
 	}
 	if cj, ok := loadCritJSONForOutputDir(outputDir); ok && cj.ActiveDiffScope != "" {
 		fmt.Fprintf(os.Stderr,

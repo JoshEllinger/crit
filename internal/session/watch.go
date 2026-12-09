@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,37 +48,53 @@ func (s *Session) RefreshDiffs() {
 	s.mu.RUnlock()
 
 	// Compute diffs without holding any lock
-	type diffResult struct {
-		path  string
-		hunks []vcs.DiffHunk
-	}
-	results := make([]diffResult, 0, len(snapshots))
+	hunksByPath := make(map[string][]vcs.DiffHunk, len(snapshots))
+	var diffPaths []string
 	for _, snap := range snapshots {
-		var hunks []vcs.DiffHunk
 		if snap.status == "added" || snap.status == "untracked" {
-			hunks = vcs.FileDiffUnifiedNewFile(snap.content)
-		} else if vc != nil {
-			h, err := vc.FileDiffUnified(snap.path, baseRef, repoRoot, false)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: diff failed for %s: %v\n", snap.path, err)
-			} else {
-				hunks = h
-			}
+			hunksByPath[snap.path] = vcs.FileDiffUnifiedNewFile(snap.content)
+		} else {
+			diffPaths = append(diffPaths, snap.path)
 		}
-		results = append(results, diffResult{path: snap.path, hunks: hunks})
 	}
+	maps.Copy(hunksByPath, diffsAgainstBase(vc, diffPaths, baseRef, repoRoot))
 
 	// Assign results under write lock — look up by path, not stale pointer
 	s.mu.Lock()
-	for _, r := range results {
+	for _, snap := range snapshots {
 		for _, f := range s.Files {
-			if f.Path == r.path {
-				f.DiffHunks = r.hunks
+			if f.Path == snap.path {
+				f.DiffHunks = hunksByPath[snap.path]
 				break
 			}
 		}
 	}
 	s.mu.Unlock()
+}
+
+// diffsAgainstBase diffs paths against baseRef: all in one call when the
+// backend offers a batch diff, then on its own each path the batch left out.
+// A path whose diff fails is missing from the result.
+func diffsAgainstBase(vc vcs.VCS, paths []string, baseRef, repoRoot string) map[string][]vcs.DiffHunk {
+	out := batchDiffs(vc, paths, baseRef, repoRoot)
+	if out == nil {
+		out = make(map[string][]vcs.DiffHunk, len(paths))
+	}
+	if vc == nil {
+		return out
+	}
+	for _, p := range paths {
+		if _, ok := out[p]; ok {
+			continue
+		}
+		h, err := vc.FileDiffUnified(p, baseRef, repoRoot, false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: diff failed for %s: %v\n", p, err)
+			continue
+		}
+		out[p] = h
+	}
+	return out
 }
 
 // RefreshFileList re-runs ChangedFiles and updates the session's file list.
@@ -243,7 +260,7 @@ func buildRefreshedFileList(existing map[string]*FileEntry, changes []vcs.FileCh
 			Comments: []Comment{},
 		}
 
-		if len(changes) > lazyFileThreshold && i >= lazyFileThreshold {
+		if isLazyIndex(len(changes), i) {
 			populateLazyFile(fe, fc, numstats, true)
 		} else if fc.Status != "deleted" {
 			if data, err := os.ReadFile(absPath); err == nil {
@@ -455,40 +472,9 @@ func (s *Session) watchFileMtimes(stop <-chan struct{}) {
 
 			changed := false
 			for _, f := range files {
-				info, err := os.Stat(f.AbsPath)
-				if err != nil {
-					continue
+				if s.applyFileEdit(f, lastMod) {
+					changed = true
 				}
-				modTime := info.ModTime()
-				if modTime.Equal(lastMod[f.Path]) {
-					continue
-				}
-				lastMod[f.Path] = modTime
-
-				data, err := os.ReadFile(f.AbsPath)
-				if err != nil {
-					continue
-				}
-				hash := fileHash(data)
-
-				s.mu.Lock()
-				// Re-check hash under write lock to avoid racing with AddComment.
-				// Without this, a comment added between a read-lock check and this
-				// write lock would be silently discarded.
-				if hash == f.FileHash {
-					s.mu.Unlock()
-					continue
-				}
-				// Snapshot on first edit of a round (markdown files)
-				if f.FileType == "markdown" && s.pendingEdits == 0 {
-					f.PreviousContent = f.Content
-					f.PreviousComments = make([]Comment, len(f.Comments))
-					copy(f.PreviousComments, f.Comments)
-				}
-				f.Content = string(data)
-				f.FileHash = hash
-				s.mu.Unlock()
-				changed = true
 			}
 
 			if changed {
@@ -501,6 +487,83 @@ func (s *Session) watchFileMtimes(stop <-chan struct{}) {
 		case <-s.roundComplete:
 			s.handleRoundCompleteFiles()
 		}
+	}
+}
+
+// applyFileEdit reads f from disk when its mtime has moved and, if the content
+// changed, updates it. It reports whether the content changed.
+//
+// The current round's diff base (PreviousContent) is left alone until
+// round-complete, so an edit during review does not change it (#1082). The
+// next base is normally taken at Finish (setWaitingForAgent). When the agent
+// starts a round without one, the content before the round's first edit is
+// the next base.
+func (s *Session) applyFileEdit(f *FileEntry, lastMod map[string]time.Time) bool {
+	info, err := os.Stat(f.AbsPath)
+	if err != nil {
+		return false
+	}
+	modTime := info.ModTime()
+	if modTime.Equal(lastMod[f.Path]) {
+		return false
+	}
+	lastMod[f.Path] = modTime
+
+	data, err := os.ReadFile(f.AbsPath)
+	if err != nil {
+		return false
+	}
+	hash := fileHash(data)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Re-check hash under write lock to avoid racing with AddComment.
+	// Without this, a comment added between a read-lock check and this
+	// write lock would be silently discarded.
+	if hash == f.FileHash {
+		return false
+	}
+	if f.FileType == "markdown" && !f.hasNextBase {
+		f.setNextBase()
+	}
+	f.Content = string(data)
+	f.FileHash = hash
+	return true
+}
+
+// setNextBase takes the file's current content and comments as the next
+// round's diff base. Caller holds s.mu.
+func (f *FileEntry) setNextBase() {
+	f.nextBase = f.Content
+	f.nextBaseComments = make([]Comment, len(f.Comments))
+	copy(f.nextBaseComments, f.Comments)
+	f.hasNextBase = true
+}
+
+// clearNextBase drops the next round's diff base. Caller holds s.mu.
+func (f *FileEntry) clearNextBase() {
+	f.nextBase = ""
+	f.nextBaseComments = nil
+	f.hasNextBase = false
+}
+
+// takeNextRoundBases sets each markdown file's diff base for the round that
+// is starting: the base applyFileEdit recorded, or, for a file the watcher saw
+// no edit to, its content as the round ends (an edit the watcher has not
+// polled yet is still on disk only, so rereadFileContents shows it as a
+// change). Files mode only; caller holds s.mu.
+func (s *Session) takeNextRoundBases() {
+	for _, f := range s.Files {
+		if f.FileType != "markdown" || f.Status == "deleted" || f.Lazy {
+			continue
+		}
+		if f.hasNextBase {
+			f.PreviousContent = f.nextBase
+			f.PreviousComments = f.nextBaseComments
+		} else {
+			f.PreviousContent = f.Content
+		}
+		f.clearNextBase()
 	}
 }
 
@@ -880,6 +943,12 @@ func (s *Session) handleRoundCompleteFiles() {
 	// rest of the round-complete pipeline (snapshot capture, SSE notify).
 	s.refreshFilesFromCLIDirs()
 
+	// Carry-forward maps comments from PreviousContent, so the new bases
+	// must be in place first.
+	s.mu.Lock()
+	s.takeNextRoundBases()
+	s.mu.Unlock()
+
 	s.loadResolvedComments()
 	s.carryForwardComments()
 
@@ -890,8 +959,8 @@ func (s *Session) handleRoundCompleteFiles() {
 	// Restore phantom entries for files that disappeared but have comments in the review file.
 	s.restoreOrphanedComments()
 
-	// Re-read all file contents and update hashes.
-	// (snapshot markdown PreviousContent in case watcher hasn't polled yet)
+	// Re-read all file contents and update hashes. Edits the watcher has not
+	// polled yet are picked up here; takeNextRoundBases already set the base.
 	//
 	// Capture the round we are about to commit BEFORE rereadFileContents and
 	// BEFORE incrementing ReviewRound. On the first round-complete after boot,

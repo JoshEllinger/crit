@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JoshEllinger/crit/internal/config"
 	"github.com/JoshEllinger/crit/internal/testutil"
 )
 
@@ -988,14 +989,16 @@ func TestListAllSessions_FiltersAndCleans(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	entries, keys := ListAllSessions()
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 alive sessions, got %d", len(entries))
+	live := ListAllSessions()
+	if len(live) != 2 {
+		t.Fatalf("expected 2 alive sessions, got %d", len(live))
 	}
 
 	foundKeys := map[string]bool{}
-	for _, key := range keys {
-		foundKeys[key] = true
+	var keys []string
+	for _, l := range live {
+		foundKeys[l.Key] = true
+		keys = append(keys, l.Key)
 	}
 	if !foundKeys["repo1"] || !foundKeys["repo2"] {
 		t.Fatalf("expected repo1 and repo2 keys, got %v", keys)
@@ -1019,9 +1022,8 @@ func TestListAllSessions_NoHomeReturnsEmpty(t *testing.T) {
 		t.Setenv("HOMEPATH", "")
 	}
 
-	entries, keys := ListAllSessions()
-	if len(entries) != 0 || len(keys) != 0 {
-		t.Fatalf("ListAllSessions without home = %d entries, %d keys; want empty", len(entries), len(keys))
+	if live := ListAllSessions(); len(live) != 0 {
+		t.Fatalf("ListAllSessions without home = %d sessions; want empty", len(live))
 	}
 }
 
@@ -2047,7 +2049,7 @@ func TestAppendCommonDaemonFlags(t *testing.T) {
 		{
 			name: "all flags set",
 			f: commonDaemonFlags{
-				Port:                        3456,
+				Port:                        config.SinglePort(3456),
 				Host:                        "0.0.0.0",
 				PublicURL:                   "https://mymac.ts.net",
 				AllowUnauthenticatedNetwork: true,
@@ -2071,8 +2073,13 @@ func TestAppendCommonDaemonFlags(t *testing.T) {
 		},
 		{
 			name: "port only",
-			f:    commonDaemonFlags{Port: 8080},
+			f:    commonDaemonFlags{Port: config.SinglePort(8080)},
 			want: []string{"--preview-file", "/tmp/x.html", "--port", "8080"},
+		},
+		{
+			name: "port range",
+			f:    commonDaemonFlags{Port: config.PortRange{First: 47800, Last: 47819}},
+			want: []string{"--preview-file", "/tmp/x.html", "--port", "47800-47819"},
 		},
 	}
 	for _, tt := range tests {

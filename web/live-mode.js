@@ -285,7 +285,8 @@
         '</div>' +
         '<div class="crit-live-iframe-pane-inner">' +
         '<div class="crit-live-iframe-frame" id="critLiveFrame">' +
-        // No `sandbox` attribute by design — see spec security section.
+        // Live mode: no `sandbox` attribute by design — the proxy port keeps
+        // the app off the API origin. Preview mode adds one after buildShell().
         '<iframe id="critLiveIframe" title="Live target" referrerpolicy="no-referrer"></iframe>' +
         '<div class="crit-live-iframe-resizer" id="critLiveResizer" role="separator" aria-orientation="vertical" aria-label="Resize live viewport" tabindex="0"></div>' +
         '</div>' +
@@ -429,13 +430,16 @@
     }
     state.isPreview = state.session.review_type === 'preview';
 
+    var titleLabel;
     if (state.isPreview) {
-      var firstFile = (state.session.files && state.session.files.length)
+      titleLabel = (state.session.files && state.session.files.length)
         ? state.session.files[0].path : 'preview';
-      setDocumentTitle('Crit — ' + firstFile);
     } else {
-      setDocumentTitle('Crit — ' + (state.session.origin || 'live'));
+      titleLabel = state.session.origin || 'live';
     }
+    setDocumentTitle(window.crit.formatReviewTitle
+      ? window.crit.formatReviewTitle({ repoName: state.session.repo_name, label: titleLabel })
+      : 'Crit — ' + titleLabel);
 
     // Extract initial route from the origin URL path (e.g.
     // "http://localhost:3333/live.html" → "/live.html") so the iframe
@@ -451,16 +455,30 @@
 
     // Capture proxyOrigin once for the message handler. The agent
     // posts from the proxy origin; the chrome lives on the API origin and
-    // accepts only that source+origin pair.
-    // Preview mode: same-origin (agent served from /preview-content/).
+    // accepts only that source+origin pair. agentTargetOrigin is where the
+    // chrome posts to.
+    // Preview mode: /preview-content is sandboxed (CSP `sandbox` without
+    // allow-same-origin, see preview_handlers.go), so its messages arrive
+    // with origin "null" and postMessage cannot target it by origin. The
+    // guard still pins ev.source to the iframe's window. Posting with '*'
+    // exposes nothing new: the previewed page's own scripts share that
+    // window with the agent and see every message anyway.
     var s = state.session || {};
     var proxyHost = window.location.hostname || 'localhost';
     if (state.isPreview) {
-      state.proxyOrigin = window.location.origin;
+      state.proxyOrigin = 'null';
+      state.agentTargetOrigin = '*';
     } else {
       state.proxyOrigin = 'http://' + proxyHost + ':' + (s.proxy_port || 0);
+      state.agentTargetOrigin = state.proxyOrigin;
     }
     buildShell();
+    // Pairs with the CSP header on /preview-content. The attribute also
+    // covers whatever the frame navigates to (a same-origin URL without the
+    // header, such as /files/), which the header alone cannot.
+    if (state.isPreview && els && els.iframe) {
+      els.iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups');
+    }
     state.promptChecks = shared.setupPromptChecks({}, function (cfg) {
       shared.applyProjectPromptTrustUI(cfg, document.getElementById('finishBtn'));
     });
@@ -1109,7 +1127,7 @@
         var p = document.getElementById('waitingPrompt');
         var text = p ? p.textContent : '';
         try {
-          await navigator.clipboard.writeText(text);
+          await shared.copyText(text);
           var label = clip.querySelector('.copy-label');
           if (label) label.textContent = 'Copied';
           clip.classList.add('copied');
@@ -1850,7 +1868,6 @@
   }
   state.pendingPinId = parsePinFragment();
   state.pendingFlashOnLoad = false;
-  state.pendingCardHighlightClear = false;
   state.resolutionCache = state.resolutionCache || {};
   state.currentRound = state.currentRound || 1;
   state.openPin = state.openPin || null;
@@ -2439,7 +2456,7 @@
       post: function (m) {
         var iw = state.iframeWindow;
         if (!iw) { _sender.requeue(m); return; }
-        try { iw.postMessage(m, state.proxyOrigin); } catch (_) { /* noop */ }
+        try { iw.postMessage(m, state.agentTargetOrigin); } catch (_) { /* noop */ }
       },
     });
 
@@ -2612,8 +2629,13 @@
           return;
         }
       } catch (_) { /* fall through to src reset */ }
+      // Preview frames are sandboxed (opaque origin), so reload() above
+      // always throws there. iframe.src is the first page crit loaded, not
+      // where the reviewer is; reload the route the agent last reported.
       try {
-        var url = els.iframe.src || proxyURL(state.currentRoute || '/');
+        var url = state.isPreview
+          ? proxyURL(state.currentRoute || '/')
+          : (els.iframe.src || proxyURL(state.currentRoute || '/'));
         var sep = url.indexOf('?') >= 0 ? '&' : '?';
         loadIframe(url + sep + '_critRoundReload=' + Date.now());
       } catch (_) { /* noop */ }
@@ -2628,29 +2650,17 @@
   // /api/session at install time; SSE live-round-start handles bumps.
 
   // ---- deep-link activation ----
-  var cardHighlightTimer = null;
   function performFlashAndScroll(pin) {
     if (!pin || !pin.id) return;
-    var clearCardHighlight = state.pendingCardHighlightClear;
-    state.pendingCardHighlightClear = false;
-    if (cardHighlightTimer) {
-      clearTimeout(cardHighlightTimer);
-      cardHighlightTimer = null;
-      try { postToAgent({ type: 'clear-highlight' }); } catch (_) { /* noop */ }
-    }
     var threadScrollAPI = window.crit && window.crit.live && window.crit.live.threadScroll;
     if (threadScrollAPI && threadScrollAPI.scrollThreadToPin) {
       try { threadScrollAPI.scrollThreadToPin(document, pin.id); } catch (_) { /* noop */ }
     }
     var anchor = pin.dom_anchor || pin.domAnchor;
     if (anchor && anchor.css_selector) {
+      // The agent keeps this highlight until the reviewer clicks in the
+      // page, presses Esc, or opens another comment.
       try { postToAgent({ type: 'keep-highlight', selector: anchor.css_selector, scroll: true }); } catch (_) { /* noop */ }
-      if (clearCardHighlight) {
-        cardHighlightTimer = setTimeout(function () {
-          try { postToAgent({ type: 'clear-highlight' }); } catch (_) { /* noop */ }
-          cardHighlightTimer = null;
-        }, 1000);
-      }
     }
     try { postToAgent({ type: 'flash-marker', pin_id: pin.id }); } catch (_) { /* noop */ }
     state.openPin = pin;
@@ -2671,7 +2681,6 @@
       announceLive('Pin ' + pinId + ' not found.');
       state.pendingPinId = null;
       state.pendingFlashOnLoad = false;
-      state.pendingCardHighlightClear = false;
       return;
     }
     var targetPath = pinPath(pin);
@@ -2704,7 +2713,6 @@
     if (!pin || !pin.id) return;
     state.pendingPinId = pin.id;
     state.pendingFlashOnLoad = false;
-    state.pendingCardHighlightClear = true;
     activatePendingPinId();
   }
   state.openPinAndFocus = openPinAndFocus;
@@ -2735,6 +2743,22 @@
     }
   }
   state.openPin_ = state.openPin_ || openPin;
+
+  // ============================================================
+  // Esc in the chrome ends a navigation highlight (a comment card or
+  // deep-link). Inputs and the composer keep their own Esc handling.
+  // ============================================================
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+    var t = ev.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    var composer = document.querySelector('.crit-live-composer-host');
+    if (composer && composer.dataset.active) return;
+    // This Esc closes Settings or leaves Pin mode; that is all it does.
+    if (state.mode === 'pin') return;
+    if (state.settingsOverlay && state.settingsOverlay.isOpen && state.settingsOverlay.isOpen()) return;
+    try { postToAgent({ type: 'clear-highlight' }); } catch (_) { /* noop */ }
+  });
 
   // ============================================================
   // Esc cancels re-anchor (chrome side).
