@@ -465,19 +465,17 @@ gh pr create --repo JoshEllinger/crit --base main --head <branch> ...
 
 Releases are fully automated via GitHub Actions (`.github/workflows/release.yml`). To cut a release:
 
-Before tagging, bump the version in `flake.nix`:
+Never push to `main` directly. The release is cut from the merge commit of the upstream-merge PR (see `upstream-merge-plan.md`), and the flake `version` already arrives with that merge (upstream bumps it in its own release commit). Check `version` in `flake.nix` matches the tag.
 
-```nix
-version = "0.x.y";
-```
+**Nix vendor hash**: `flake.nix` also contains a pinned `vendorHash`. Whenever Go dependencies change (`go.mod`/`go.sum`), this hash must be updated. The `nix` job (in `test.yml` and `release.yml`) runs `scripts/check-nix-build.sh` and fails with the correct replacement hash if it's stale; it only fails when the hash really is stale. To update locally: set `vendorHash = pkgs.lib.fakeHash;`, run `nix build .`, and copy the hash from the error output.
 
-**Nix vendor hash**: `flake.nix` also contains a pinned `vendorHash`. Whenever Go dependencies change (`go.mod`/`go.sum`), this hash must be updated. The release workflow runs `nix build .` and will fail with the correct replacement hash if it's stale. To update locally: set `vendorHash = pkgs.lib.fakeHash;`, run `nix build .`, and copy the hash from the error output.
-
-Then commit, tag, and push:
+Then, after the PR is merged (by you, never by an agent without asking):
 
 ```bash
-git add flake.nix && git commit -m "chore: bump Nix flake version to v0.x.y"
-git tag v0.x.y && git push origin main v0.x.y
+git fetch origin && git checkout --detach origin/main
+git tag -d v0.x.y 2>/dev/null   # the local copy may be upstream's tag of the same name
+git tag -a v0.x.y -m "v0.x.y"   # annotated, on the PR's merge commit
+git push origin v0.x.y
 ```
 
 Pushing the tag triggers the workflow, which:
@@ -519,6 +517,6 @@ EOF2
 The crit Claude Code plugin (`/crit` + `crit-cli` skills + the plan-hook) is distributed through the **`lucidworks/lucidworks-claude-marketplace`** repo, which references this repo's `integrations/claude-code/` directory via a pinned `git-subdir` source. After cutting a release, bump that pin so the marketplace serves the new version:
 
 1. In `lucidworks/lucidworks-claude-marketplace`, edit `.claude-plugin/marketplace.json` → the `crit` plugin entry → `source.ref` → `v0.x.y`.
-2. Open a PR (the marketplace requires review); merging publishes the update to Claude Code users.
+2. Open a PR titled `[crit] Bump plugin ref to v0.x.y` (the marketplace requires review); merging publishes the update to Claude Code users. Hold the merge until the GitHub release page and binaries exist.
 
 Do **not** bump the marketplace's top-level `version` for this — that repo bumps versions only when explicitly intended, and it isn't required for plugin discovery.
