@@ -37,7 +37,15 @@ esac
 # Get latest release tag if not specified
 VERSION="${VERSION:-}"
 if [ -z "$VERSION" ]; then
-  VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')"
+  # /releases/latest redirects to /releases/tag/<tag>. Read the tag from the redirect:
+  # unlike api.github.com (60 unauthenticated calls per hour per IP, shared by an
+  # office or VPN), it is not rate limited, so this keeps working for everyone.
+  LATEST_URL="$(curl -fsSIL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
+  VERSION="${LATEST_URL##*/tag/}"
+  case "$VERSION" in
+    v[0-9]*) ;;
+    *) VERSION="" ;;
+  esac
 fi
 
 if [ -z "$VERSION" ]; then
